@@ -172,10 +172,12 @@ def theil_sen(xs, ys):
     return median(sl) if sl else 0.0
 
 
-def check_rule_C(tl, vl, pre):
+def check_rule_C(tl, vl, pre, t_act=None, clean_idx=None):
     """Rule C: a clear upward departure only at the very end, with 2-5
     elevated active readings and too little time to confirm, is
-    insufficient_data."""
+    insufficient_data. When the full active timestamps are supplied,
+    the time calculations use them (glitches included), as the brief
+    requires; otherwise the cleaned timestamps are used."""
     thr_e = pre + math.log(1.25)
     n = len(tl)
     cnt = 0
@@ -184,8 +186,14 @@ def check_rule_C(tl, vl, pre):
         cnt += 1
         i -= 1
     if 2 <= cnt <= 5 and i >= 0:
-        mid = (tl[i] + tl[i + 1]) / 2.0
-        if tl[-1] - mid < 7:
+        if t_act is not None and clean_idx is not None:
+            a_first = clean_idx[i + 1]
+            mid = (t_act[a_first - 1] + t_act[a_first]) / 2.0
+            span = t_act[-1] - mid
+        else:
+            mid = (tl[i] + tl[i + 1]) / 2.0
+            span = tl[-1] - mid
+        if span < 7:
             return 'insufficient_data', None
     return 'no_change', None
 
@@ -206,6 +214,10 @@ def classify(t, v):
         return 'insufficient_data', None
     fl = glitch_flags(act)
     clean = [(tt, vv) for (tt, vv), f in zip(act, fl) if not f]
+    # clean_idx maps each clean reading back to its position in the full
+    # active series; rule C time calculations must use the full active
+    # timestamps (glitches included), not the cleaned ones.
+    clean_idx = [i for i, f in enumerate(fl) if not f]
     tl = [x[0] for x in clean]
     vl = [math.log(x[1]) for x in clean]
     n = len(tl)
@@ -220,7 +232,11 @@ def classify(t, v):
     k25 = max(6, n // 4)
     pre0 = median(vl[:k25])
     # Rule C pre-check: tail-only departure of 2-5 elevated readings,
-    # no earlier departure.
+    # no earlier departure. The elevated count excludes glitches, but
+    # both time calculations use the full active timestamps (glitches
+    # included), as the brief requires: the midpoint is between the last
+    # active timestamp before the tail and the first elevated tail
+    # timestamp, and the span runs to the last active timestamp.
     thr_c = pre0 + math.log(1.25)
     cnt_c = 0
     i_c = n - 1
@@ -228,8 +244,9 @@ def classify(t, v):
         cnt_c += 1
         i_c -= 1
     if 2 <= cnt_c <= 5 and i_c >= 0:
-        mid_c = (tl[i_c] + tl[i_c + 1]) / 2.0
-        if tl[-1] - mid_c < 7:
+        a_first = clean_idx[i_c + 1]
+        mid_c = (t_act[a_first - 1] + t_act[a_first]) / 2.0
+        if t_act[-1] - mid_c < 7:
             tail_start = tl[i_c + 1]
             earlier = [sm[j] for j in range(n) if tl[j] < tail_start - 10]
             if not earlier or max(earlier) <= pre0 + math.log(1.25):
@@ -238,23 +255,31 @@ def classify(t, v):
     post_end = median(vl[-k25:])
     late = median(vl[-max(6, n // 4):])
     peak = max(sm)
-    # CUSUM best-split median shift.
-    pref = [0.0]
-    for x in vl:
-        pref.append(pref[-1] + x)
-    best_s, best_k = 0.0, -1
-    for k in range(6, n - 6):
-        m1 = pref[k] / k
-        m2 = (pref[n] - pref[k]) / (n - k)
-        s = abs(m2 - m1) * math.sqrt(k * (n - k) / n)
-        if s > best_s:
-            best_s, best_k = s, k
-    split_med = abs(median(vl[best_k:]) - median(vl[:best_k]))
+    # CUSUM best-split median shift. A 6/6 split needs at least 13 clean
+    # readings, and a split only exists when some k beats a zero score
+    # (a perfectly flat series leaves best_k at -1, and slicing vl[-1:]
+    # would silently fake a split). With no valid split, the step test
+    # falls back to the end-to-end shift alone (split_med 0, sep_ok False).
     shift_e2e = abs(post_end - pre)
-    mid = (median(vl[:best_k]) + median(vl[best_k:])) / 2.0
-    f_pre = sum(1 for x in vl[:best_k] if x > mid) / max(1, best_k)
-    f_post = sum(1 for x in vl[best_k:] if x < mid) / max(1, n - best_k)
-    sep_ok = f_pre < 0.22 and f_post < 0.22
+    split_med = 0.0
+    sep_ok = False
+    if n >= 13:
+        pref = [0.0]
+        for x in vl:
+            pref.append(pref[-1] + x)
+        best_s, best_k = 0.0, -1
+        for k in range(6, n - 6):
+            m1 = pref[k] / k
+            m2 = (pref[n] - pref[k]) / (n - k)
+            s = abs(m2 - m1) * math.sqrt(k * (n - k) / n)
+            if s > best_s:
+                best_s, best_k = s, k
+        if best_k >= 0:
+            split_med = abs(median(vl[best_k:]) - median(vl[:best_k]))
+            mid = (median(vl[:best_k]) + median(vl[best_k:])) / 2.0
+            f_pre = sum(1 for x in vl[:best_k] if x > mid) / max(1, best_k)
+            f_post = sum(1 for x in vl[best_k:] if x < mid) / max(1, n - best_k)
+            sep_ok = f_pre < 0.22 and f_post < 0.22
     step_rise = (shift_e2e >= 0.165 or split_med >= 0.165) and sep_ok
     # Spike: a clear peak that later returns toward baseline, with a
     # multi-reading, multi-day elevated group and a recovery after it.
@@ -286,7 +311,7 @@ def classify(t, v):
             if cnt >= 4 and span_e >= 2.5 and pre_cnt >= 6 and pre_span >= 10 and rec_ok:
                 spike = True
     if not spike and not step_rise:
-        return check_rule_C(tl, vl, pre)
+        return check_rule_C(tl, vl, pre, t_act, clean_idx)
     # Subsampled copies for the onset fits (identical when n <= 500).
     tl_f, vl_f = subsample(tl, vl)
     if spike:
